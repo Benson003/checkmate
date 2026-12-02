@@ -52,7 +52,8 @@ const acpi_10_guid = uefi.Guid{
     .node = .{ 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
 };
 
-fn channelBits(mask: u32) struct { pos: u8, size: u8 } {
+const ChanLayout = struct { pos: u8, size: u8 };
+fn channelBits(mask: u32) ChanLayout {
     if (mask == 0) return .{ .pos = 0, .size = 0 };
     return .{
         .pos = @intCast(@ctz(mask)),
@@ -157,28 +158,58 @@ pub fn main() noreturn {
         boot_params.screen_info.lfb_linelength = g.mode.info.pixels_per_scan_line * bytes_per_pixel;
         boot_params.screen_info.lfb_depth = @intCast(bytes_per_pixel * 8);
 
-        const blue_chan = channelBits(g.mode.info.pixel_information.blue_mask);
-        const red_chan = channelBits(g.mode.info.pixel_information.red_mask);
-        const green_chan = channelBits(g.mode.info.pixel_information.green_mask);
-        const rsvd_chan = channelBits(g.mode.info.pixel_information.reserved_mask);
+        const ScreenChannels = struct {
+            red: ChanLayout,
+            green: ChanLayout,
+            blue: ChanLayout,
+            rsvd: ChanLayout,
+        };
 
-        boot_params.screen_info.blue_pos = blue_chan.pos;
-        boot_params.screen_info.blue_size = blue_chan.size;
-        boot_params.screen_info.red_pos = red_chan.pos;
-        boot_params.screen_info.red_size = red_chan.size;
-        boot_params.screen_info.green_pos = green_chan.pos;
-        boot_params.screen_info.green_size = green_chan.size;
-        boot_params.screen_info.rsvd_pos = rsvd_chan.pos;
-        boot_params.screen_info.rsvd_size = rsvd_chan.size;
+        const channels: ScreenChannels = switch (g.mode.info.pixel_format) {
+            // Blue at bits 0..7, Green at 8..15, Red at 16..23
+            .blue_green_red_reserved_8_bit_per_color => .{
+                .blue = .{ .pos = 0, .size = 8 },
+                .green = .{ .pos = 8, .size = 8 },
+                .red = .{ .pos = 16, .size = 8 },
+                .rsvd = .{ .pos = 24, .size = 8 },
+            },
+            // Red at bits 0..7, Green at 8..15, Blue at 16..23
+            .red_green_blue_reserved_8_bit_per_color => .{
+                .red = .{ .pos = 0, .size = 8 },
+                .green = .{ .pos = 8, .size = 8 },
+                .blue = .{ .pos = 16, .size = 8 },
+                .rsvd = .{ .pos = 24, .size = 8 },
+            },
+            // Only read PixelInformation bitmasks when format is explicitly .bit_mask
+            .bit_mask => .{
+                .blue = channelBits(g.mode.info.pixel_information.blue_mask),
+                .green = channelBits(g.mode.info.pixel_information.green_mask),
+                .red = channelBits(g.mode.info.pixel_information.red_mask),
+                .rsvd = channelBits(g.mode.info.pixel_information.reserved_mask),
+            },
+            // No linear framebuffer bit layout available
+            .blt_only => .{
+                .blue = .{ .pos = 0, .size = 0 },
+                .green = .{ .pos = 0, .size = 0 },
+                .red = .{ .pos = 0, .size = 0 },
+                .rsvd = .{ .pos = 0, .size = 0 },
+            },
+        };
+
+        boot_params.screen_info.blue_pos = channels.blue.pos;
+        boot_params.screen_info.blue_size = channels.blue.size;
+        boot_params.screen_info.green_pos = channels.green.pos;
+        boot_params.screen_info.green_size = channels.green.size;
+        boot_params.screen_info.red_pos = channels.red.pos;
+        boot_params.screen_info.red_size = channels.red.size;
+        boot_params.screen_info.rsvd_pos = channels.rsvd.pos;
+        boot_params.screen_info.rsvd_size = channels.rsvd.size;
     }
 
     // Allocate the kernel heap pool ONCE before the loop
     const pool = boot_services.allocatePages(.any, .loader_data, 256) catch shutdown(.out_of_resources, "failed to allocate heap pool");
     boot_params.pool_base_ptr = @intFromPtr(pool.ptr);
     boot_params.pool_len = pool.len * 4096;
-
-    _ = con_out.outputString(comptime std.unicode.utf8ToUtf16LeStringLiteral("Before EBS\r\n")) catch {};
-    boot_services.stall(1_000_000) catch {};
 
     // 2. The Retry Loop: Only fetch map and attempt exit
     var exited = false;
